@@ -15,6 +15,14 @@ import {
   loggedWords,
   loggerView,
   milesWords,
+  MILES_STEP,
+  formFromDraft,
+  hrLoadWords,
+  hrProblem,
+  hrProblemWords,
+  joinTime,
+  splitTime,
+  timeWords,
   morningFor,
   newRunId,
   noSuggestionWords,
@@ -22,6 +30,7 @@ import {
   openForm,
   reasonSentence,
   resolveForm,
+  rpeNote,
   rowerCue,
   rowerCueFor,
   runPlanWords,
@@ -117,26 +126,28 @@ describe('dateChoices', () => {
   it('is empty before the program starts', () => {
     expect(dateChoices('2026-11-01', START)).toEqual([])
   })
-  it('runs from this program week’s Monday up to today', () => {
+  it('runs from the program start up to today in week 1', () => {
     expect(dateChoices('2026-11-02', START)).toEqual(['2026-11-02'])
     expect(dateChoices('2026-11-05', START)).toEqual(['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05'])
-    expect(dateChoices('2026-11-11', START)).toEqual(['2026-11-09', '2026-11-10', '2026-11-11'])
   })
-  it('on a Monday also offers yesterday, the last day of the week before, so a Sunday run keeps its date and week', () => {
-    expect(dateChoices('2026-11-09', START)).toEqual(['2026-11-08', '2026-11-09'])
-    expect(dateChoices('2026-11-16', START)).toEqual(['2026-11-15', '2026-11-16'])
-    expect(dateChoices('2026-11-10', START)).toEqual(['2026-11-09', '2026-11-10'])
-    // Week 1's Monday: yesterday is before the program.
-    expect(dateChoices('2026-11-02', START)).toEqual(['2026-11-02'])
-    expect(dayChoiceWords('2026-11-08', '2026-11-09')).toBe('Sun')
+  it('reaches back the last 14 days across program weeks (Nov 6: log after the fact), oldest first', () => {
+    const days = dateChoices('2026-11-20', START)
+    expect(days).toHaveLength(15)
+    expect(days[0]).toBe('2026-11-06')
+    expect(days.at(-1)).toBe('2026-11-20')
+    // A Sunday run logged the next morning still keeps its date and week.
+    expect(dateChoices('2026-11-09', START)).toContain('2026-11-08')
   })
-  it('says which days can be logged', () => {
-    expect(dayChoicesNote('2026-11-09', START)).toBe('Yesterday, the last day of last week, can still be logged; later days cannot.')
-    expect(dayChoicesNote('2026-11-05', START)).toBe('Earlier days of this program week can be logged; later ones cannot.')
+  it('says which days can be logged, and how a late run reads', () => {
+    expect(dayChoicesNote()).toBe('The last 14 days can be logged. A run logged late is read like any other: with no morning check the day after, it reads hold.')
   })
   it('names each choice by its weekday, and today as Today', () => {
     expect(dayChoiceWords('2026-11-05', '2026-11-05')).toBe('Today')
     expect(dayChoiceWords('2026-11-02', '2026-11-05')).toBe('Mon')
+  })
+  it('adds the date once a weekday could name two days', () => {
+    expect(dayChoiceWords('2026-11-09', '2026-11-16')).toBe('Mon Nov 9')
+    expect(dayChoiceWords('2026-11-10', '2026-11-16')).toBe('Tue')
   })
 })
 
@@ -189,7 +200,7 @@ describe('loggerView', () => {
   })
   it('keeps the date the logger opened on when midnight passes', () => {
     // Opened Friday 11:55 pm for the long run; saved at 12:02 am Saturday.
-    const form = { ...openForm('2026-11-06'), type: 'long' as const, miles: 4, maxPain: 2 }
+    const form = { ...openForm('2026-11-06'), type: 'long' as const, miles: 4, maxPain: 2, rpe: 3 }
     const view = formView({ ...base, today: '2026-11-07', picked: { date: form.date, type: form.type } })
     expect(view).toMatchObject({ date: '2026-11-06', scheduled: 'run:long', dateLost: null })
     const draft = toRun(resolveForm(form, view), 'r', GYM)
@@ -199,22 +210,24 @@ describe('loggerView', () => {
     expect(formView({ ...base, today: '2026-11-09', picked: { date: '2026-11-08', type: 'easy' } })).toMatchObject({ date: '2026-11-08', week: 1, dateLost: null })
   })
   it('a pinned date that is no longer a choice is said in words and blocks Save until a day is picked again', () => {
-    // Opened Saturday, still open on Monday: Saturday is in last week and not yesterday.
-    const form = { ...openForm('2026-11-07'), type: 'easy' as const, miles: 3, maxPain: 1 }
-    const view = formView({ ...base, today: '2026-11-09', picked: { date: form.date, type: form.type } })
-    expect(view).toMatchObject({ dateLost: '2026-11-07', dates: ['2026-11-08', '2026-11-09'] })
+    // Opened Saturday Nov 7, still open 15 days later: past the 14-day window.
+    const form = { ...openForm('2026-11-07'), type: 'easy' as const, miles: 3, maxPain: 1, rpe: 3 }
+    const view = formView({ ...base, today: '2026-11-22', picked: { date: form.date, type: form.type } })
+    expect(view.dateLost).toBe('2026-11-07')
+    expect(view.dates[0]).toBe('2026-11-08')
+    expect(view.dates).toHaveLength(15)
     expect(toRun(resolveForm(form, view), 'r', GYM)).toEqual({ ok: false, blocker: 'Pick the day first' })
     expect(leadWords(view)).toBe('Pick the day this run happened')
-    const repicked = formView({ ...base, today: '2026-11-09', picked: { date: '2026-11-09', type: form.type } })
+    const repicked = formView({ ...base, today: '2026-11-22', picked: { date: '2026-11-22', type: form.type } })
     expect(repicked.dateLost).toBeNull()
-    expect(toRun(resolveForm({ ...form, date: '2026-11-09' }, repicked), 'r', GYM).ok).toBe(true)
+    expect(toRun(resolveForm({ ...form, date: '2026-11-22' }, repicked), 'r', GYM).ok).toBe(true)
   })
   it('on Monday, a run picked for Sunday logs into the week it happened', () => {
     // Fri long and Sun off swapped in week 1; the long run happened Sunday, at a pain that reads hold.
     const moves = [{ id: 'm', week: 1, dayA: 'fri' as const, dayB: 'sun' as const }]
     const view = formView({ ...base, today: '2026-11-09', history: history({ sessionMoves: moves }), picked: { date: '2026-11-08', type: null } })
     expect(view).toMatchObject({ date: '2026-11-08', week: 1, scheduled: 'run:long', preselected: 'long' })
-    const draft = toRun(resolveForm({ ...emptyForm(), miles: 4, maxPain: 5 }, view), 'run-2026-11-08', GYM)
+    const draft = toRun(resolveForm({ ...emptyForm(), miles: 4, maxPain: 5, rpe: 6 }, view), 'run-2026-11-08', GYM)
     expect(draft.ok && draft.run).toMatchObject({ date: '2026-11-08', type: 'long', miles: 4 })
     // Saved, it reads hold in week 1, so week 2 is capped at week 1's miles.
     const runs = [run('2026-11-02', 3, 'mbr'), run('2026-11-04', 3), ...(draft.ok ? [draft.run] : [])]
@@ -301,7 +314,7 @@ describe('swaps at the gym (M4b, design section 7)', () => {
   })
   it('a swap not at the gym still logs, and stores the gym it was logged at', () => {
     const view = formView({ ...base, today: '2026-11-04', gym: NEITHER, picked: { date: null, type: 'elliptical-swap' } })
-    const draft = toRun(resolveForm({ ...emptyForm(), minutes: 35, maxPain: 1 }, view), 'r', 'loc-1')
+    const draft = toRun(resolveForm({ ...emptyForm(), minutes: 35, maxPain: 1, rpe: 4 }, view), 'r', 'loc-1')
     expect(draft).toMatchObject({ ok: true, run: { type: 'elliptical-swap', miles: 0, minutes: 35, locationId: 'loc-1' } })
   })
 })
@@ -311,7 +324,7 @@ describe('a run swap logged for an earlier day (M4b review)', () => {
     expect(loggedDate('2026-11-03', START, '2026-11-02')).toBe('2026-11-02')
     expect(loggedDate('2026-11-03', START, null)).toBe('2026-11-03')
     // A pinned date no longer a choice is the view's dateLost; until a day is picked again the gym follows today.
-    expect(loggedDate('2026-11-10', START, '2026-11-06')).toBe('2026-11-10')
+    expect(loggedDate('2026-11-25', START, '2026-11-06')).toBe('2026-11-25')
     expect(formView({ ...base, today: '2026-11-03', picked: { date: '2026-11-02', type: null } }).date).toBe(loggedDate('2026-11-03', START, '2026-11-02'))
   })
   it('says which gym the swap is stored at, and that another is a tap away', () => {
@@ -321,7 +334,7 @@ describe('a run swap logged for an earlier day (M4b review)', () => {
     // Monday at Marriott (no elliptical), logged Tuesday with Planet Fitness active and Marriott picked for Monday.
     const view = formView({ ...base, today: '2026-11-03', gym: ROWER_ONLY, picked: { date: '2026-11-02', type: 'elliptical-swap' } })
     expect(typeDetail('elliptical-swap', view)).toBe('Not at Marriott Downtown')
-    expect(toRun(resolveForm({ ...openForm('2026-11-03'), date: '2026-11-02', minutes: 35, maxPain: 1 }, view), 'r', 'loc-1')).toMatchObject({ ok: true, run: { date: '2026-11-02', locationId: 'loc-1' } })
+    expect(toRun(resolveForm({ ...openForm('2026-11-03'), date: '2026-11-02', minutes: 35, maxPain: 1, rpe: 4 }, view), 'r', 'loc-1')).toMatchObject({ ok: true, run: { date: '2026-11-02', locationId: 'loc-1' } })
   })
 })
 
@@ -334,7 +347,7 @@ describe('openForm', () => {
 describe('words for the date', () => {
   it('says which pinned day can no longer be logged, and what to do', () => {
     expect(dateLostWords('2026-11-07')).toBe(
-      'Saturday Nov 7, the day this run was started for, can no longer be logged: runs log for this program week up to today, and on a Monday for yesterday too. Pick a day to save it.',
+      'Saturday Nov 7, the day this run was started for, can no longer be logged: runs log for the last 14 days up to today. Pick a day to save it.',
     )
   })
   it('Save names the day when it is not today', () => {
@@ -406,6 +419,64 @@ describe('milesWords', () => {
   })
 })
 
+describe('formFromDraft (Strava import)', () => {
+  it('opens on the activity with max pain unrated, so Save waits on it, and the effort Strava had or none', () => {
+    const form = formFromDraft({ date: '2026-11-05', type: 'easy', miles: 3.11, minutes: 27.25, rpe: null, stravaUrl: 'https://www.strava.com/activities/1', notes: 'Morning Run' })
+    expect(form).toMatchObject({ date: '2026-11-05', type: 'easy', miles: 3.11, minutes: 27.25, rpe: null, maxPain: null, stravaUrl: 'https://www.strava.com/activities/1', notes: 'Morning Run', strides: null, tempo: null })
+    expect(formFromDraft({ date: '2026-11-05', type: 'easy', miles: 3, minutes: 27, rpe: 7, stravaUrl: '', notes: '' }).rpe).toBe(7)
+  })
+  it('a draft kept by a tab from before RPE opens on its effort word as 3, 5 or 8, and one with neither opens unrated', () => {
+    expect(formFromDraft({ date: '2026-11-05', type: 'easy', miles: 3, minutes: 27, effort: 'hard', stravaUrl: '', notes: '' }).rpe).toBe(8)
+    expect(formFromDraft({ date: '2026-11-05', type: 'easy', miles: 3, minutes: 27, effort: null, stravaUrl: '', notes: '' }).rpe).toBeNull()
+    expect(formFromDraft({ date: '2026-11-05', type: 'easy', miles: 3, minutes: 27, stravaUrl: '', notes: '' }).rpe).toBeNull()
+  })
+  it('carries the watch’s heart rate in; a draft kept by a pre-phase-2 tab lacks the keys and opens on null (the rpe precedent)', () => {
+    const withHr = formFromDraft({ date: '2026-11-05', type: 'easy', miles: 3, minutes: 27, rpe: null, avgHr: 150, maxHr: 171, stravaUrl: '', notes: '' })
+    expect(withHr).toMatchObject({ avgHr: 150, maxHr: 171 })
+    const without = formFromDraft({ date: '2026-11-05', type: 'easy', miles: 3, minutes: 27, rpe: null, stravaUrl: '', notes: '' })
+    expect(without).toMatchObject({ avgHr: null, maxHr: null })
+    expect(formFromDraft({ date: '2026-11-05', type: 'easy', miles: 3, minutes: 27, rpe: null, avgHr: null, maxHr: null, stravaUrl: '', notes: '' })).toMatchObject({ avgHr: null, maxHr: null })
+  })
+})
+
+describe('time in minutes and seconds (Nov 6)', () => {
+  it('stores 27:13 as minutes with the seconds a fraction of one, and reads it back exactly', () => {
+    const stored = joinTime(27, 13)
+    expect(stored).toBeCloseTo(27 + 13 / 60, 10)
+    expect(splitTime(stored)).toEqual({ minutes: 27, seconds: 13 })
+  })
+  it('reads an old whole-minute run as so many minutes and no seconds', () => {
+    expect(splitTime(35)).toEqual({ minutes: 35, seconds: 0 })
+  })
+  it('carries seconds past 59 into the minutes, and never goes below zero', () => {
+    expect(splitTime(joinTime(10, 75))).toEqual({ minutes: 11, seconds: 15 })
+    expect(joinTime(0, -5)).toBe(0)
+    expect(splitTime(-1)).toEqual({ minutes: 0, seconds: 0 })
+  })
+  it('round-trips every second of a long run without drift', () => {
+    for (let total = 0; total <= 3 * 3600; total += 7) {
+      const m = Math.floor(total / 60)
+      const sec = total % 60
+      expect(splitTime(joinTime(m, sec))).toEqual({ minutes: m, seconds: sec })
+    }
+  })
+  it('says whole minutes in words, and minutes with seconds as a clock reads them', () => {
+    expect(timeWords(35)).toBe('35 minutes')
+    expect(timeWords(1)).toBe('1 minute')
+    expect(timeWords(joinTime(27, 13))).toBe('27:13')
+    expect(timeWords(joinTime(62, 5))).toBe('1:02:05')
+    expect(timeWords(joinTime(8, 3))).toBe('8:03')
+  })
+})
+
+describe('distance in hundredths of a mile (Nov 6)', () => {
+  it('steps by 0.01 mile and keeps two decimals', () => {
+    expect(MILES_STEP).toBe(0.01)
+    expect(milesWords(3.17)).toBe('3.17 miles')
+    expect(milesWords(0.01)).toBe('0.01 miles')
+  })
+})
+
 describe('weekLine', () => {
   const fromPlan = { miles: 3, target: { target: 10, capped: false, reason: 'from the plan' } }
   it('reads like the brief: miles against the target, with this run, and where the target came from', () => {
@@ -431,7 +502,8 @@ describe('resolveForm', () => {
   const suggestion = { type: 'easy' as const, miles: 3.5, headline: '3.5 miles', strides: true, tempo: false, fasterAllowed: false, swapSuggested: false, reasons: [] }
   it('follows the suggestion until a field is touched', () => {
     const resolved = resolveForm(emptyForm(), { date: '2026-11-04', type: 'easy', suggestion })
-    expect(resolved).toMatchObject({ date: '2026-11-04', miles: 3.5, strides: true, tempo: false, swap: false, maxPain: null, effort: 'easy' })
+    expect(resolved).toMatchObject({ date: '2026-11-04', miles: 3.5, strides: true, tempo: false, swap: false, maxPain: null, rpe: null, effort: null })
+    expect(resolveForm({ ...emptyForm(), rpe: 5 }, { date: '2026-11-04', type: 'easy', suggestion })).toMatchObject({ rpe: 5, effort: 'moderate' })
     expect(resolveForm({ ...emptyForm(), miles: 4, strides: false }, { date: '2026-11-04', type: 'easy', suggestion })).toMatchObject({ miles: 4, strides: false })
   })
   it('logs a swap as 0 miles with no strides or tempo', () => {
@@ -457,11 +529,28 @@ describe('stravaProblem', () => {
 })
 
 describe('toRun', () => {
-  const ready: ResolvedForm = { date: '2026-11-04', dateLost: null, type: 'easy', swap: false, miles: 3.25, minutes: 32, effort: 'easy', maxPain: 2, strides: true, tempo: false, stravaUrl: '', notes: '' }
-  it('keeps Save disabled with words until max pain is rated and a type is picked', () => {
+  const ready: ResolvedForm = { date: '2026-11-04', dateLost: null, type: 'easy', swap: false, miles: 3.25, minutes: 32, rpe: 2, effort: 'easy', avgHr: null, maxHr: null, maxPain: 2, strides: true, tempo: false, stravaUrl: '', notes: '' }
+  it('keeps Save disabled with words until max pain and effort are rated and a type is picked', () => {
     expect(toRun({ ...ready, maxPain: null }, 'r', GYM)).toEqual({ ok: false, blocker: 'Rate max pain first' })
     expect(toRun({ ...ready, type: null }, 'r', GYM)).toEqual({ ok: false, blocker: 'Pick the type first' })
     expect(toRun({ ...ready, type: null, maxPain: null }, 'r', GYM)).toEqual({ ok: false, blocker: 'Pick the type and rate max pain first' })
+    expect(toRun({ ...ready, rpe: null, effort: null }, 'r', GYM)).toEqual({ ok: false, blocker: 'Rate effort first' })
+    expect(toRun({ ...ready, maxPain: null, rpe: null, effort: null }, 'r', GYM)).toEqual({ ok: false, blocker: 'Rate max pain and effort first' })
+    expect(toRun({ ...ready, type: null, maxPain: null, rpe: null, effort: null }, 'r', GYM)).toEqual({ ok: false, blocker: 'Pick the type, rate max pain and effort first' })
+  })
+  it('stores the RPE as rated and the effort word as its band, for every RPE from 1 to 10', () => {
+    for (let rpe = 1; rpe <= 10; rpe++) {
+      const draft = toRun({ ...ready, rpe, effort: null }, 'r', GYM)
+      expect(draft.ok, String(rpe)).toBe(true)
+      if (!draft.ok) continue
+      expect(draft.run.rpe).toBe(rpe)
+      expect(draft.run.effort).toBe(rpe <= 3 ? 'easy' : rpe <= 6 ? 'moderate' : 'hard')
+      expect(Run.parse(draft.run)).toEqual(draft.run)
+    }
+  })
+  it('says what an RPE reads as, in words', () => {
+    expect(rpeNote(null)).toBe('Required. 1–3 reads easy, 4–6 moderate, 7–10 hard.')
+    expect(rpeNote(6)).toBe('RPE 6 reads moderate. 1–3 easy, 4–6 moderate, 7–10 hard.')
   })
   it('a lost date blocks Save before anything else', () => {
     expect(toRun({ ...ready, dateLost: '2026-11-01', maxPain: null }, 'r', GYM)).toEqual({ ok: false, blocker: 'Pick the day first' })
@@ -474,7 +563,7 @@ describe('toRun', () => {
   })
   it('builds a run the schema accepts, leaving blank optional fields off', () => {
     const draft = toRun(ready, 'run-2026-11-04', GYM)
-    expect(draft).toEqual({ ok: true, run: { id: 'run-2026-11-04', date: '2026-11-04', type: 'easy', miles: 3.25, minutes: 32, effort: 'easy', maxPain: 2, strides: true, tempo: false } })
+    expect(draft).toEqual({ ok: true, run: { id: 'run-2026-11-04', date: '2026-11-04', type: 'easy', miles: 3.25, minutes: 32, effort: 'easy', rpe: 2, maxPain: 2, strides: true, tempo: false } })
     if (draft.ok) expect(Run.parse(draft.run)).toEqual(draft.run)
   })
   it('trims the link and the note', () => {
@@ -496,12 +585,69 @@ describe('toRun', () => {
   })
   it('a swap’s only measure is its minutes, so Save waits on them instead of storing 0', () => {
     const swap: ResolvedForm = { ...ready, type: 'rower-swap', swap: true, miles: 0, minutes: 0, strides: false }
-    expect(toRun(swap, 'r', GYM)).toEqual({ ok: false, blocker: 'Set the minutes first' })
+    expect(toRun(swap, 'r', GYM)).toEqual({ ok: false, blocker: 'Set the time first' })
     expect(toRun({ ...swap, maxPain: null }, 'r', GYM)).toEqual({ ok: false, blocker: 'Rate max pain first' })
     expect(toRun({ ...swap, minutes: 35 }, 'r', GYM).ok).toBe(true)
   })
   it('a run keeps its miles as the measure, so untouched minutes still save', () => {
     expect(toRun({ ...ready, minutes: 0 }, 'r', GYM).ok).toBe(true)
+  })
+
+  it('empty or valid heart-rate fields never block Save, and a saved run carries them only when set: absent stays absent, never 0', () => {
+    expect(toRun(ready, 'r', GYM)).toMatchObject({ ok: true })
+    const empty = toRun(ready, 'r', GYM)
+    expect(empty.ok && 'avgHr' in empty.run).toBe(false)
+    expect(empty.ok && 'maxHr' in empty.run).toBe(false)
+    const both = toRun({ ...ready, avgHr: 150, maxHr: 171 }, 'r', GYM)
+    expect(both.ok && both.run).toMatchObject({ avgHr: 150, maxHr: 171 })
+    if (both.ok) expect(Run.parse(both.run)).toEqual(both.run)
+    const alone = toRun({ ...ready, avgHr: 150 }, 'r', GYM)
+    expect(alone.ok && alone.run).toMatchObject({ avgHr: 150 })
+    expect(alone.ok && 'maxHr' in alone.run).toBe(false)
+    if (alone.ok) expect(Run.parse(alone.run)).toEqual(alone.run)
+  })
+
+  it('a typed heart rate out of bounds, or an average above the max, blocks Save in words, never as a raw schema error', () => {
+    expect(toRun({ ...ready, avgHr: 20 }, 'r', GYM)).toEqual({ ok: false, blocker: 'Fix the heart rate first: average heart rate is a whole number from 30 to 250' })
+    expect(toRun({ ...ready, avgHr: 300 }, 'r', GYM)).toMatchObject({ ok: false })
+    expect(toRun({ ...ready, maxHr: 300 }, 'r', GYM)).toEqual({ ok: false, blocker: 'Fix the heart rate first: max heart rate is a whole number from 30 to 250' })
+    expect(toRun({ ...ready, avgHr: 172, maxHr: 171 }, 'r', GYM)).toEqual({ ok: false, blocker: 'Fix the heart rate first: average is above max' })
+  })
+})
+
+describe('hrProblem and its words', () => {
+  it('an empty or valid field is never a problem; the pair check needs both set', () => {
+    expect(hrProblem(null, null)).toBeNull()
+    expect(hrProblem(150, null)).toBeNull()
+    expect(hrProblem(null, 171)).toBeNull()
+    expect(hrProblem(150, 171)).toBeNull()
+    expect(hrProblem(150, 150)).toBeNull()
+  })
+  it('refuses out-of-bounds, non-whole and inverted values in words', () => {
+    expect(hrProblem(29, null)).toBe('average heart rate is a whole number from 30 to 250')
+    expect(hrProblem(150.5, null)).toContain('average heart rate')
+    expect(hrProblem(null, 251)).toBe('max heart rate is a whole number from 30 to 250')
+    expect(hrProblem(172, 171)).toBe('average is above max')
+    expect(hrProblemWords(172, 171)).toBe('Average is above max. Fix it or clear the field to save.')
+    expect(hrProblemWords(150, 171)).toBeNull()
+  })
+})
+
+describe('hrLoadWords (the saved screen)', () => {
+  const hr = { maxHr: 190, restingHr: 50 }
+  it('says the HR load beside the sRPE words when the run has minutes and an average and Settings hold both numbers', () => {
+    expect(hrLoadWords({ minutes: 40, avgHr: 150 }, hr)).toBe('HR load 72, from an average of 150 over 40 minutes.')
+    expect(hrLoadWords({ minutes: 27 + 13 / 60, avgHr: 150 }, hr)).toBe('HR load 49, from an average of 150 over 27:13.')
+  })
+  it('says nothing rather than 0 when anything is missing: no average, no minutes, no settings, or half the settings', () => {
+    expect(hrLoadWords({ minutes: 40 }, hr)).toBeNull()
+    expect(hrLoadWords({ minutes: 0, avgHr: 150 }, hr)).toBeNull()
+    expect(hrLoadWords({ minutes: 40, avgHr: 150 }, null)).toBeNull()
+    expect(hrLoadWords({ minutes: 40, avgHr: 150 }, undefined)).toBeNull()
+    expect(hrLoadWords({ minutes: 40, avgHr: 150 }, { maxHr: 190 })).toBeNull()
+  })
+  it('an average below resting is a computed 0, said as 0, not silence: effort below resting is no load', () => {
+    expect(hrLoadWords({ minutes: 40, avgHr: 40 }, hr)).toBe('HR load 0, from an average of 40 over 40 minutes.')
   })
 })
 

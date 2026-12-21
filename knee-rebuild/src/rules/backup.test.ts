@@ -76,7 +76,7 @@ const oldHotel: Location = { ...hotel, id: 'loc-2', name: 'Airport Hilton', extr
 function tables(): BackupTables {
   return {
     workouts: [
-      { id: '2026-11-03-p1-a', date: '2026-11-03', templateId: 'p1-a', phase: 1, week: 1, isDeload: false, startedAt: '2026-11-03T11:00:00.000Z', finishedAt: '2026-11-03T12:00:00.000Z', maxPainDuring: 2, notes: 'Felt fine', status: 'finished' },
+      { id: '2026-11-03-p1-a', date: '2026-11-03', templateId: 'p1-a', phase: 1, week: 1, isDeload: false, startedAt: '2026-11-03T11:00:00.000Z', finishedAt: '2026-11-03T12:00:00.000Z', maxPainDuring: 2, sessionRpe: 7, durationMinutes: 52, notes: 'Felt fine', status: 'finished' },
       { id: '2026-11-10-p1-a', date: '2026-11-10', templateId: 'p1-a', phase: 1, week: 2, isDeload: false, startedAt: '2026-11-10T11:00:00.000Z', status: 'in-progress', locationId: 'loc-1' },
     ],
     setLogs: [
@@ -91,7 +91,7 @@ function tables(): BackupTables {
       { id: 'mc-2026-11-12', date: '2026-11-12', appliesTo: null, stiffnessUnder30Min: false, worseThanYesterday: true, visibleSwelling: false, warmth: true, painChangePoints: 2, redFlags: ['locking'], notes: 'Caught on the stairs “twice”\nthen fine' },
     ],
     runs: [
-      { id: 'run-2026-11-02', date: '2026-11-02', type: 'mbr', miles: 3, minutes: 33, effort: 'easy', maxPain: 1, strides: true, tempo: false, stravaUrl: 'https://www.strava.com/activities/1', notes: 'Windy' },
+      { id: 'run-2026-11-02', date: '2026-11-02', type: 'mbr', miles: 3, minutes: 33, effort: 'easy', rpe: 3, avgHr: 150, maxHr: 171, maxPain: 1, strides: true, tempo: false, stravaUrl: 'https://www.strava.com/activities/1', notes: 'Windy' },
       { id: 'run-2026-11-11', date: '2026-11-11', type: 'rower-swap', miles: 0, minutes: 35, effort: 'moderate', maxPain: 1, strides: false, tempo: true, locationId: 'loc-1' },
     ],
     gateTests: [
@@ -105,6 +105,11 @@ function tables(): BackupTables {
       { slotId: 'p1a-2', substitutionIds: ['box-step-up', 'split-squat'], editedOn: '2026-11-17' },
       { slotId: 'p1b-1', cues: ['Slow down'], substitutionIds: [], editedOn: '2026-11-18' },
     ],
+    addedSlots: [
+      { id: 'added-a1', templateId: 'p1-a', exerciseId: 'db-bench-press', sets: 3, repsMin: 8, repsMax: 10, addedOn: '2026-11-18' },
+      { id: 'added-a2', templateId: 'p1-b', exerciseId: 'wall-sit', sets: 2, repsMin: 30, repsMax: 45, addedOn: '2026-11-19' },
+    ],
+    hrSettings: [{ id: 'heart-rate', maxHr: 190, restingHr: 50 }],
   }
 }
 
@@ -153,7 +158,7 @@ describe('the export file', () => {
 
   it('is two-space JSON with a final newline, named for the day it is written', () => {
     const text = backupText(built())
-    expect(text.startsWith('{\n  "app": "knee-rebuild",\n  "schemaVersion": 4,\n  "exportedAt": "2026-11-21T14:05:00.000Z",\n')).toBe(true)
+    expect(text.startsWith('{\n  "app": "knee-rebuild",\n  "schemaVersion": 7,\n  "exportedAt": "2026-11-21T14:05:00.000Z",\n')).toBe(true)
     expect(text.endsWith('}\n')).toBe(true)
     expect(backupFileName('2026-11-21')).toBe('knee-rebuild-2026-11-21.json')
   })
@@ -180,10 +185,10 @@ describe('reading a file back', () => {
   })
 
   it('refuses a newer schema version, saying how to get an app that reads it, in the update prompt’s own words', () => {
-    expect(parseBackup(fileText({ ...built(), schemaVersion: 5 }))).toEqual({
+    expect(parseBackup(fileText({ ...built(), schemaVersion: 8 }))).toEqual({
       ok: false,
       refusal:
-        'This backup is from a newer version of the app (schema version 5; this one reads up to 4). Open the app with a signal and tap Reload now when “A new version is ready” shows, then import it again. Nothing was imported.',
+        'This backup is from a newer version of the app (schema version 8; this one reads up to 7). Open the app with a signal and tap Reload now when “A new version is ready” shows, then import it again. Nothing was imported.',
     })
     // The prompt the refusal sends Shawn to is the one the app shows (src/App.tsx): its sentence and its button.
     expect(appSource).toContain('<span>A new version is ready. It will not reload on its own.</span>')
@@ -301,23 +306,30 @@ describe('older files carried forward', () => {
       schemaVersion: 2,
       exportedAt: EXPORTED_AT,
       settings: m3Settings,
-      workouts: t.workouts.map((w) => without(w, 'locationId')),
+      workouts: t.workouts.map((w) => without(without(without(w, 'locationId'), 'sessionRpe'), 'durationMinutes')),
       setLogs: t.setLogs.map((s) => without(s, 'rackCapped')),
       morningChecks: t.morningChecks,
-      runs: t.runs.map((r) => without(r, 'locationId')),
+      runs: t.runs.map((r) => without(without(without(without(r, 'locationId'), 'rpe'), 'avgHr'), 'maxHr')),
       gateTests: t.gateTests,
       sessionMoves: t.sessionMoves,
     }
   }
-  const v3 = () => ({ ...v2(), schemaVersion: 3, settings: without(settings, 'lastExportedAt'), workouts: tables().workouts, locations: tables().locations })
+  const v3 = () => ({ ...v2(), schemaVersion: 3, settings: without(settings, 'lastExportedAt'), workouts: tables().workouts.map((w) => without(without(w, 'sessionRpe'), 'durationMinutes')), locations: tables().locations })
+  // Version 5 as the build before metrics phase 1 wrote it: every list, and runs and sessions without their RPE or minutes.
+  const v5 = () => ({ ...v3(), schemaVersion: 5, programOverrides: tables().programOverrides, addedSlots: tables().addedSlots })
+  // Version 6 as the build before metrics phase 2 wrote it: sessions with their RPE and minutes, runs with their RPE but no heart rate, and no heart-rate settings list.
+  const v6 = () => ({ ...v5(), schemaVersion: 6, workouts: tables().workouts, runs: tables().runs.map((r) => without(without(r, 'avgHr'), 'maxHr')) })
 
   it('has a step for every version from the oldest up to this one', () => {
     for (let v = OLDEST_SCHEMA_VERSION; v < BACKUP_SCHEMA_VERSION; v++) expect(MIGRATIONS[v], `version ${v}`).toBeTypeOf('function')
   })
 
-  it('version 2 gains an empty gyms list, version 3 an empty Program edits list', () => {
+  it('version 2 gains an empty gyms list, version 3 an empty Program edits list, version 4 an empty added exercises list, version 5 nothing, version 6 an empty heart-rate settings list', () => {
     expect(MIGRATIONS[2]?.(v2())).toEqual({ ...v2(), schemaVersion: 3, locations: [] })
     expect(MIGRATIONS[3]?.(v3())).toEqual({ ...v3(), schemaVersion: 4, programOverrides: [] })
+    expect(MIGRATIONS[4]?.({ ...v3(), schemaVersion: 4, programOverrides: [] })).toEqual({ ...v3(), schemaVersion: 5, programOverrides: [], addedSlots: [] })
+    expect(MIGRATIONS[5]?.(v5())).toEqual({ ...v5(), schemaVersion: 6 })
+    expect(MIGRATIONS[6]?.(v6())).toEqual({ ...v6(), schemaVersion: 7, hrSettings: [] })
   })
 
   it('a step leaves a list the file already has for the schema to judge', () => {
@@ -334,24 +346,51 @@ describe('older files carried forward', () => {
     expect(read.backup.settings).toEqual({ ...m3Settings, activeLocationId: 'planet-fitness', kit: ['ankle-strap', 'mini-band'] })
     expect(read.backup.locations).toEqual([])
     expect(read.backup.programOverrides).toEqual([])
+    expect(read.backup.addedSlots).toEqual([])
     expect(read.backup.setLogs).toEqual(v2().setLogs)
   })
 
   it('reads a version 3 file with its gyms and no edits', () => {
     const read = parseBackup(fileText(v3()))
-    expect(read).toMatchObject({ ok: true, migratedFrom: 3, backup: { locations: tables().locations, programOverrides: [] } })
+    expect(read).toMatchObject({ ok: true, migratedFrom: 3, backup: { locations: tables().locations, programOverrides: [], addedSlots: [] } })
+  })
+
+  it('reads a version 5 file with runs keeping their effort words, and invents no RPE or minutes', () => {
+    const read = parseBackup(fileText(v5()))
+    expect(read).toMatchObject({ ok: true, migratedFrom: 5 })
+    if (!read.ok) return
+    expect(read.backup.runs.map((r) => [r.effort, r.rpe])).toEqual([
+      ['easy', undefined],
+      ['moderate', undefined],
+    ])
+    expect(read.backup.workouts.map((w) => [w.sessionRpe, w.durationMinutes])).toEqual([
+      [undefined, undefined],
+      [undefined, undefined],
+    ])
+  })
+
+  it('reads a version 6 file with an empty heart-rate settings list, and invents no heart rate on its runs', () => {
+    const read = parseBackup(fileText(v6()))
+    expect(read).toMatchObject({ ok: true, migratedFrom: 6 })
+    if (!read.ok) return
+    expect(read.backup.hrSettings).toEqual([])
+    expect(read.backup.runs.map((r) => [r.avgHr, r.maxHr])).toEqual([
+      [undefined, undefined],
+      [undefined, undefined],
+    ])
+    expect(read.backup.runs.map((r) => r.rpe)).toEqual([3, undefined])
   })
 
   it('a version with no step can’t be carried', () => {
     expect(() => migrateForward({ schemaVersion: 1 })).toThrow('no step carries a version 1 backup forward')
-    expect(migrateForward({ schemaVersion: 4, a: 1 })).toEqual({ schemaVersion: 4, a: 1 })
+    expect(migrateForward({ schemaVersion: 7, a: 1 })).toEqual({ schemaVersion: 7, a: 1 })
   })
 })
 
 describe('what a file holds', () => {
   it('counts each table, the archived gyms, and the days logged', () => {
     expect(summarize(tables())).toEqual({
-      counts: { workouts: 2, setLogs: 5, morningChecks: 2, runs: 2, gateTests: 2, sessionMoves: 1, locations: 3, programOverrides: 3 },
+      counts: { workouts: 2, setLogs: 5, morningChecks: 2, runs: 2, gateTests: 2, sessionMoves: 1, locations: 3, programOverrides: 3, addedSlots: 2, hrSettings: 1 },
       archivedGyms: 1,
       first: '2026-11-02',
       last: '2026-11-14',
@@ -368,12 +407,15 @@ describe('what a file holds', () => {
     phone.workouts.push({ ...phone.workouts[0]!, id: '2026-11-12-p1-b', date: '2026-11-12', templateId: 'p1-b' })
     phone.setLogs.push({ ...phone.setLogs[0]!, id: 'a' }, { ...phone.setLogs[0]!, id: 'b' })
     phone.programOverrides.push({ slotId: 'p1c-1', cues: ['New'], editedOn: '2026-11-21' })
+    // A pre-phase-2 file has no heart-rate row, so an import from one erases the phone's: named as "1 heart rate setting" (the row holds both numbers; accepted wording, PROGRAM-QUESTIONS 150).
+    file.hrSettings = []
     // A row on the same key that changed is replaced, not lost.
     phone.runs[0] = { ...phone.runs[0]!, notes: 'edited' }
     expect(lostOnImport(phone, file)).toEqual([
       { table: 'workouts', count: 1 },
       { table: 'setLogs', count: 2 },
       { table: 'programOverrides', count: 1 },
+      { table: 'hrSettings', count: 1 },
     ])
     expect(lostOnImport(file, phone)).toEqual([])
   })

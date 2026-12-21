@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Day, Effort, IsoDate, IsoDateTime, LoadUnit, Pain, ReadingResult, Rpe, RunType, SetSide, Side, StopReason, WorkoutStatus } from './enums.ts'
+import { Day, Effort, IsoDate, IsoDateTime, LoadUnit, Pain, ReadingResult, Rpe, RunType, SetSide, Side, StopReason, WholeRpe, WorkoutStatus } from './enums.ts'
 import { EquipmentId, Slot } from './program.ts'
 
 const id = z.string().min(1)
@@ -103,6 +103,10 @@ export const Location = z.strictObject({
 })
 export type Location = z.infer<typeof Location>
 
+/** A session's minutes as Finish, End or the Summary store them: the stepper's range, in whole minutes (metrics phase 1). */
+export const DURATION_MIN = 1
+export const DURATION_MAX = 300
+
 /** One per lift day. */
 export const Workout = z.strictObject({
   id,
@@ -114,6 +118,18 @@ export const Workout = z.strictObject({
   startedAt: IsoDateTime.optional(),
   finishedAt: IsoDateTime.optional(),
   maxPainDuring: Pain.optional(),
+  /**
+   * How hard the whole session was, 1 to 10, asked at Finish (metrics phase 1). Stored only when
+   * Shawn rated it; without it, training load reads the average of the sets' RPE
+   * (src/rules/trainingLoad.ts). Reopen clears it.
+   */
+  sessionRpe: WholeRpe.optional(),
+  /**
+   * How long the session took, in whole minutes, from the stepper on Finish or End (preset from the
+   * sets' times, or an estimate for a late entry), or added later from the Summary. Not the runner's
+   * time window, which decides what runs. Reopen clears it.
+   */
+  durationMinutes: z.number().int().min(DURATION_MIN).max(DURATION_MAX).optional(),
   notes: z.string().optional(),
   status: WorkoutStatus,
   /** The gym, stamped at Start. Absent means Planet Fitness: every workout before M4b was there. */
@@ -169,6 +185,10 @@ export const MorningCheck = z.strictObject({
 })
 export type MorningCheck = z.infer<typeof MorningCheck>
 
+/** A run's heart rate fields take whole beats per minute inside this range; anything outside is a watch misread, not a measurement (metrics phase 2). */
+export const RUN_HR_MIN = 30
+export const RUN_HR_MAX = 250
+
 /** Swaps count as the week's session but add no miles. */
 export const Run = z.strictObject({
   id,
@@ -176,7 +196,17 @@ export const Run = z.strictObject({
   type: RunType,
   miles: z.number().nonnegative(),
   minutes: z.number().nonnegative(),
+  /**
+   * The effort word: written by the run logger from `rpe` (1–3 easy, 4–6 moderate, 7–10 hard), and
+   * all a run logged before metrics phase 1 has, read then as RPE 3, 5 or 8.
+   */
   effort: Effort,
+  /** Effort as rated, 1 to 10 whole (metrics phase 1). Absent on runs logged before it. */
+  rpe: WholeRpe.optional(),
+  /** Average heart rate, whole bpm, from a watch via Strava or typed (metrics phase 2). Absent means no heart rate, never 0. */
+  avgHr: z.number().int().min(RUN_HR_MIN).max(RUN_HR_MAX).optional(),
+  /** Max heart rate on the run, whole bpm, same sources (metrics phase 2). Absent means no heart rate, never 0. */
+  maxHr: z.number().int().min(RUN_HR_MIN).max(RUN_HR_MAX).optional(),
   maxPain: Pain,
   strides: z.boolean().default(false),
   tempo: z.boolean().default(false),
@@ -185,8 +215,33 @@ export const Run = z.strictObject({
   notes: z.string().optional(),
   /** Where a swap (elliptical or rower) was done. Absent means Planet Fitness, or a run outside. */
   locationId: id.optional(),
-})
+}).refine((r) => r.avgHr === undefined || r.maxHr === undefined || r.avgHr <= r.maxHr, { message: 'average heart rate is at or under max', path: ['avgHr'] })
 export type Run = z.infer<typeof Run>
+
+/** Shawn's max heart rate as Settings takes it, in whole bpm: the stepper's range, and all a stored row or a backup may hold (metrics phase 2). */
+export const HR_MAX_MIN = 120
+export const HR_MAX_MAX = 230
+/** Shawn's resting heart rate, same deal. Its top sits under HR_MAX_MIN, so any stored pair already has resting under max. */
+export const HR_RESTING_MIN = 25
+export const HR_RESTING_MAX = 100
+
+/**
+ * The heart-rate numbers TRIMP needs (metrics phase 2), in a one-row table of their own
+ * (src/db/db.ts, Dexie version 7), never on the settings row: older builds parse that row strictly
+ * on every read, so a new key there would brick a rollback (PROGRAM-QUESTIONS 132, 150). Both
+ * fields are optional: a stepper touch saves only the touched number, and the app never invents
+ * the other one. The HR load is computed only when both are set.
+ */
+export const HrSettings = z
+  .strictObject({
+    id: z.literal('heart-rate'),
+    /** Max heart rate, whole bpm. */
+    maxHr: z.number().int().min(HR_MAX_MIN).max(HR_MAX_MAX).optional(),
+    /** Resting heart rate, whole bpm. */
+    restingHr: z.number().int().min(HR_RESTING_MIN).max(HR_RESTING_MAX).optional(),
+  })
+  .refine((s) => s.maxHr === undefined || s.restingHr === undefined || s.restingHr < s.maxHr, { message: 'resting heart rate is under max', path: ['restingHr'] })
+export type HrSettings = z.infer<typeof HrSettings>
 
 /** A gate test entry. Hop tests store three trials per side and keep the best. */
 export const GateTest = z.strictObject({
@@ -250,3 +305,26 @@ export const ProgramOverride = z
   })
   .refine((o) => o.cues !== undefined || o.substitutionIds !== undefined, { message: 'an override edits the cues, the substitutions, or both' })
 export type ProgramOverride = z.infer<typeof ProgramOverride>
+
+/** The most exercises Shawn can add to one session, and the most sets one added exercise takes. */
+export const ADDED_SLOTS_MAX = 6
+export const ADDED_SETS_MAX = 6
+
+/**
+ * An exercise Shawn added to a session (Dexie version 5): the template it joins (a phase's A, B or
+ * C), the catalog exercise and the sets and rep range he chose. Whether the exercise can be added,
+ * and the slot it becomes (rule, units, order), is `slotFromAdded` in src/rules/addedSlots.ts;
+ * the seed is never written, the engine lays the slot after the template's own.
+ */
+export const AddedSlot = z
+  .strictObject({
+    id: Slot.shape.id,
+    templateId: id,
+    exerciseId: Slot.shape.exerciseId,
+    sets: z.number().int().min(1).max(ADDED_SETS_MAX),
+    repsMin: Slot.shape.repsMin,
+    repsMax: Slot.shape.repsMax,
+    addedOn: IsoDate,
+  })
+  .refine((a) => a.repsMax >= a.repsMin, { message: 'the top of the range is not below the bottom', path: ['repsMax'] })
+export type AddedSlot = z.infer<typeof AddedSlot>

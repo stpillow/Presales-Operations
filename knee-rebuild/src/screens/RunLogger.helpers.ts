@@ -1,5 +1,6 @@
+import { RETRO_DAYS, retroDates } from '../rules/retro.ts'
 import type { History } from '../db/repo.ts'
-import { addDays, dateOf, dayOf, daysBetween, scheduledSession, weekOf } from '../rules/calendar.ts'
+import { addDays, dayOf, daysBetween, scheduledSession, weekOf } from '../rules/calendar.ts'
 import { runSwapsHere, type Available, type RunSwapHere } from '../rules/equipment.ts'
 import { swapCallAt, type SwapCall } from '../rules/gymDay.ts'
 import { attachChecks, runReading, subjectReadings } from '../rules/history.ts'
@@ -7,8 +8,9 @@ import { isSwap } from '../rules/mileage.ts'
 import { morningCheckApplies, morningReading } from '../rules/reading.ts'
 import { progressionSuspended, stopMessage } from '../rules/redFlags.ts'
 import { phaseWeekOf } from '../rules/session.ts'
+import { EFFORT_RPE, effortFromRpe, hrLoadOf, hrPair } from '../rules/trainingLoad.ts'
 import { runTypeFor, runsInWeek, suggestRun, weekMilesSummary, type RunSuggestion, type WeekMiles } from '../rules/weekPlan.ts'
-import { Effort, Run, RunType, type Day, type DaySession, type IsoDate, type MorningCheck, type Program, type ReadingResult, type Settings } from '../schema/index.ts'
+import { Effort, RUN_HR_MAX, RUN_HR_MIN, Run, RunType, type Day, type DaySession, type HrSettings, type IsoDate, type MorningCheck, type Program, type ReadingResult, type Settings } from '../schema/index.ts'
 import { dateWords, noSwapMachineWords, runLabel, sessionLabel, shortDateWords } from './Today.helpers.ts'
 
 /**
@@ -23,46 +25,74 @@ export type ProgramLike = Pick<Program, 'weeklyTemplate' | 'weeklyTemplateRows' 
 
 /** The five types, in the order the screen offers them. */
 export const RUN_TYPES: readonly RunType[] = RunType.options
-export const EFFORTS: readonly Effort[] = Effort.options
 
-export const MILES_STEP = 0.25
+/** Distance in hundredths of a mile, as a watch reports it (Shawn, Nov 6). */
+export const MILES_STEP = 0.01
 /** One run's ceiling: far over any run in the plan, low enough that a stray extra digit can't save as typed. */
 export const MILES_MAX = 30
-export const MINUTES_STEP = 5
+export const MINUTES_STEP = 1
 export const MINUTES_MAX = 600
+export const SECONDS_MAX = 59
 
-const EFFORT_WORDS: Record<Effort, string> = { easy: 'Easy', moderate: 'Moderate', hard: 'Hard' }
+/**
+ * A run's time is entered as minutes and seconds and stored as minutes, the seconds a fraction of one
+ * (Run.minutes; 27:13 is 27 + 13/60), so a stored run, a backup and the mileage rules read it as before.
+ */
+export function splitTime(minutes: number): { minutes: number; seconds: number } {
+  const total = Math.max(0, Math.round(minutes * 60))
+  return { minutes: Math.floor(total / 60), seconds: total % 60 }
+}
 
-export function effortWords(effort: Effort): string {
-  return EFFORT_WORDS[effort]
+/** Minutes and seconds back to the stored minutes; seconds past 59 carry into the minutes. */
+export function joinTime(minutes: number, seconds: number): number {
+  const total = Math.max(0, Math.round(minutes) * 60 + Math.round(seconds))
+  return total / 60
+}
+
+/** "35 minutes", "1 minute", or with seconds "27:13" (and "1:02:05" past an hour). */
+export function timeWords(minutes: number): string {
+  const { minutes: m, seconds: s } = splitTime(minutes)
+  if (s === 0) return `${m} ${m === 1 ? 'minute' : 'minutes'}`
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return m >= 60 ? `${Math.floor(m / 60)}:${pad(m % 60)}:${pad(s)}` : `${m}:${pad(s)}`
+}
+
+const BANDS = '1–3 easy, 4–6 moderate, 7–10 hard'
+
+/** The line under the effort picker: what the RPE reads as, the band in words (metrics phase 1). */
+export function rpeNote(rpe: number | null): string {
+  if (rpe === null) return 'Required. 1–3 reads easy, 4–6 moderate, 7–10 hard.'
+  return `RPE ${rpe} reads ${effortFromRpe(rpe)}. ${BANDS}.`
 }
 
 const SHORT_DAY: Record<Day, string> = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' }
 
-/** "Today", else the weekday ("Mon"): inside one program week the weekday names the date. */
+/** "Today"; else the weekday ("Mon") inside the last week, where it names one date; else the weekday and date ("Mon Oct 26"). */
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+function monthAndDayOf(date: IsoDate): { month: string; day: number } {
+  return { month: MONTHS[Number(date.slice(5, 7)) - 1] ?? '', day: Number(date.slice(8, 10)) }
+}
+
 export function dayChoiceWords(date: IsoDate, today: IsoDate): string {
-  return date === today ? 'Today' : SHORT_DAY[dayOf(date)]
+  if (date === today) return 'Today'
+  if (daysBetween(date, today) < 7) return SHORT_DAY[dayOf(date)]
+  const { month, day } = monthAndDayOf(date)
+  return `${SHORT_DAY[dayOf(date)]} ${month} ${day}`
 }
 
 /**
- * The dates a run can be logged for: this program week's Monday up to today and, on a Monday,
- * yesterday too, the last day of the week before, so a Sunday run logged the next morning keeps its
- * date and counts in the week it happened (PROGRAM-QUESTIONS 62). Empty before the program starts.
+ * The dates a run can be logged for: today and the RETRO_DAYS before it, never before the program
+ * starts (`retroDates`; Shawn's Nov 6 ask to log after the fact widens PROGRAM-QUESTIONS 62's
+ * this-week-only window, PROGRAM-QUESTIONS 141). Empty before the program starts.
  */
 export function dateChoices(today: IsoDate, startDate: IsoDate): IsoDate[] {
-  const week = weekOf(today, startDate)
-  if (week < 1) return []
-  const monday = dateOf(startDate, week, 'mon')
-  const thisWeek = Array.from({ length: daysBetween(monday, today) + 1 }, (_, i) => addDays(monday, i))
-  return week > 1 && today === monday ? [addDays(today, -1), ...thisWeek] : thisWeek
+  if (weekOf(today, startDate) < 1) return []
+  return [...retroDates(today, startDate), today]
 }
 
-/** The note under the day choices: which days can be logged. */
-export function dayChoicesNote(today: IsoDate, startDate: IsoDate): string {
-  const week = weekOf(today, startDate)
-  return week > 1 && today === dateOf(startDate, week, 'mon')
-    ? 'Yesterday, the last day of last week, can still be logged; later days cannot.'
-    : 'Earlier days of this program week can be logged; later ones cannot.'
+/** The note under the day choices: which days can be logged, and how a late one reads. */
+export function dayChoicesNote(): string {
+  return `The last ${RETRO_DAYS} days can be logged. A run logged late is read like any other: with no morning check the day after, it reads hold.`
 }
 
 /**
@@ -197,7 +227,7 @@ export function leadWords(view: { date: IsoDate; dateLost?: IsoDate | null; sche
 
 /** What happened when the pinned date dropped out of the choices, and what to do. */
 export function dateLostWords(lost: IsoDate): string {
-  return `${shortDateWords(lost)}, the day this run was started for, can no longer be logged: runs log for this program week up to today, and on a Monday for yesterday too. Pick a day to save it.`
+  return `${shortDateWords(lost)}, the day this run was started for, can no longer be logged: runs log for the last ${RETRO_DAYS} days up to today. Pick a day to save it.`
 }
 
 /** The Save button: it names the day when that is not today, since the date stays as the logger opened. */
@@ -319,7 +349,12 @@ export interface RunForm {
   type: RunType | null
   miles: number | null
   minutes: number
-  effort: Effort
+  /** Effort as RPE 1 to 10; null until rated: like max pain, Save waits for it (metrics phase 1). */
+  rpe: number | null
+  /** Average heart rate from a watch, optional (metrics phase 2): null is "no heart rate", never 0, and an empty field never blocks Save. */
+  avgHr: number | null
+  /** Max heart rate on the run, same deal. */
+  maxHr: number | null
   /** Null until rated: max pain is required, and unknown is not clean. */
   maxPain: number | null
   strides: boolean | null
@@ -331,7 +366,7 @@ export interface RunForm {
 }
 
 export function emptyForm(): RunForm {
-  return { date: null, type: null, miles: null, minutes: 0, effort: 'easy', maxPain: null, strides: null, tempo: null, stravaUrl: '', notes: '', gymPick: null }
+  return { date: null, type: null, miles: null, minutes: 0, rpe: null, avgHr: null, maxHr: null, maxPain: null, strides: null, tempo: null, stravaUrl: '', notes: '', gymPick: null }
 }
 
 /**
@@ -340,6 +375,30 @@ export function emptyForm(): RunForm {
  */
 export function openForm(today: IsoDate): RunForm {
   return { ...emptyForm(), date: today }
+}
+
+/**
+ * The form opened from a Strava activity (src/rules/stravaImport.ts): its day, type, miles, time,
+ * effort when Strava had one, the watch's heart rate when it had that (metrics phase 2), link and
+ * name, with max pain left unrated so Save waits on it, and strides and tempo following the type as
+ * on any run. A draft a tab kept from before RPE carries an effort word instead (takeDraft doesn't
+ * validate): it opens on that word as 3, 5 or 8; one from before phase 2 lacks the heart-rate keys
+ * and opens on null, the same precedent.
+ */
+export function formFromDraft(draft: {
+  date: IsoDate
+  type: RunType
+  miles: number
+  minutes: number
+  rpe?: number | null
+  effort?: Effort | null
+  avgHr?: number | null
+  maxHr?: number | null
+  stravaUrl: string
+  notes: string
+}): RunForm {
+  const rpe = draft.rpe ?? (draft.effort ? EFFORT_RPE[draft.effort] : null)
+  return { ...emptyForm(), date: draft.date, type: draft.type, miles: draft.miles, minutes: draft.minutes, rpe, avgHr: draft.avgHr ?? null, maxHr: draft.maxHr ?? null, stravaUrl: draft.stravaUrl, notes: draft.notes }
 }
 
 /** The form with every "follow" filled in: what the screen shows and what Save would log. */
@@ -351,7 +410,12 @@ export interface ResolvedForm {
   swap: boolean
   miles: number
   minutes: number
-  effort: Effort
+  rpe: number | null
+  /** The RPE's band, for the words; null until rated. */
+  effort: Effort | null
+  /** As typed or imported, never clamped: `hrProblem` refuses a bad value in words (metrics phase 2). */
+  avgHr: number | null
+  maxHr: number | null
   maxPain: number | null
   strides: boolean
   tempo: boolean
@@ -369,7 +433,10 @@ export function resolveForm(form: RunForm, view: { date: IsoDate; dateLost?: Iso
     swap,
     miles: swap ? 0 : (form.miles ?? view.suggestion?.miles ?? 0),
     minutes: form.minutes,
-    effort: form.effort,
+    rpe: form.rpe,
+    effort: form.rpe === null ? null : effortFromRpe(form.rpe),
+    avgHr: form.avgHr,
+    maxHr: form.maxHr,
     maxPain: form.maxPain,
     strides: swap ? false : (form.strides ?? view.suggestion?.strides ?? false),
     tempo: swap ? false : (form.tempo ?? view.suggestion?.tempo ?? false),
@@ -386,6 +453,38 @@ export function stravaProblem(text: string): string | null {
   return 'That Strava link was refused: it has to be an https address on strava.com, like https://www.strava.com/activities/123. Fix it or clear it to save.'
 }
 
+/**
+ * What is wrong with the heart-rate fields, as a lowercase fragment, or null: an empty or valid
+ * field is never a problem ("never blocks Save" means that), a typed number outside 30–250 or not
+ * whole is refused here, in words, before the schema would refuse it raw, and an average above the
+ * max is refused only when both are set (metrics phase 2).
+ */
+export function hrProblem(avgHr: number | null, maxHr: number | null): string | null {
+  const bad = (n: number) => !Number.isInteger(n) || n < RUN_HR_MIN || n > RUN_HR_MAX
+  if (avgHr !== null && bad(avgHr)) return `average heart rate is a whole number from ${RUN_HR_MIN} to ${RUN_HR_MAX}`
+  if (maxHr !== null && bad(maxHr)) return `max heart rate is a whole number from ${RUN_HR_MIN} to ${RUN_HR_MAX}`
+  if (avgHr !== null && maxHr !== null && avgHr > maxHr) return 'average is above max'
+  return null
+}
+
+/** `hrProblem` as the sentence beside the fields; null with nothing wrong. */
+export function hrProblemWords(avgHr: number | null, maxHr: number | null): string | null {
+  const problem = hrProblem(avgHr, maxHr)
+  if (problem === null) return null
+  return `${problem.charAt(0).toUpperCase()}${problem.slice(1)}. Fix it or clear the field to save.`
+}
+
+/**
+ * The saved screen's HR-load line (Banister TRIMP, src/rules/trainingLoad.ts), e.g.
+ * "HR load 72, from an average of 150 over 40 minutes." — null when the run has no minutes or no
+ * average heart rate, or Settings don't hold both numbers: the screen then says nothing, never 0.
+ */
+export function hrLoadWords(run: Pick<Run, 'minutes' | 'avgHr'>, settings: Pick<HrSettings, 'maxHr' | 'restingHr'> | null | undefined): string | null {
+  const load = hrLoadOf(run.minutes > 0 ? run.minutes : null, run.avgHr ?? null, hrPair(settings))
+  if (load === null || run.avgHr === undefined) return null
+  return `HR load ${Math.round(load)}, from an average of ${run.avgHr} over ${timeWords(run.minutes)}.`
+}
+
 export type RunDraft = { ok: true; run: Run } | { ok: false; blocker: string }
 
 /**
@@ -395,14 +494,20 @@ export type RunDraft = { ok: true; run: Run } | { ok: false; blocker: string }
  * outside stores none.
  */
 export function toRun(form: ResolvedForm, id: string, locationId: string): RunDraft {
-  const { type, maxPain } = form
+  const { type, maxPain, rpe } = form
   if (form.dateLost !== null) return { ok: false, blocker: 'Pick the day first' }
-  if (type === null && maxPain === null) return { ok: false, blocker: 'Pick the type and rate max pain first' }
-  if (maxPain === null) return { ok: false, blocker: 'Rate max pain first' }
-  if (type === null) return { ok: false, blocker: 'Pick the type first' }
+  if (type === null || maxPain === null || rpe === null) {
+    const rate = [maxPain === null ? 'max pain' : null, rpe === null ? 'effort' : null].filter((w): w is string => w !== null)
+    const steps = [type === null ? 'pick the type' : null, rate.length > 0 ? `rate ${rate.join(' and ')}` : null].filter((w): w is string => w !== null)
+    const joined = steps.length === 2 && rate.length === 2 ? `${steps[0]}, ${steps[1]}` : steps.join(' and ')
+    return { ok: false, blocker: `${joined.charAt(0).toUpperCase()}${joined.slice(1)} first` }
+  }
   // A swap logs no miles, so its minutes are all it measures: an untouched 0 would store a session as nothing.
-  if (form.swap && form.minutes === 0) return { ok: false, blocker: 'Set the minutes first' }
+  if (form.swap && form.minutes === 0) return { ok: false, blocker: 'Set the time first' }
   if (stravaProblem(form.stravaUrl)) return { ok: false, blocker: 'Fix or clear the Strava link first' }
+  // Empty or valid heart-rate fields never block; a typed bad value does, in words, never as a raw schema error (metrics phase 2).
+  const hr = hrProblem(form.avgHr, form.maxHr)
+  if (hr) return { ok: false, blocker: `Fix the heart rate first: ${hr}` }
   const link = form.stravaUrl.trim()
   const notes = form.notes.trim()
   return {
@@ -413,7 +518,12 @@ export function toRun(form: ResolvedForm, id: string, locationId: string): RunDr
       type,
       miles: form.swap ? 0 : round2(form.miles),
       minutes: form.minutes,
-      effort: form.effort,
+      // The only writer of a run's effort: always the RPE's band, so the two never disagree.
+      effort: effortFromRpe(rpe),
+      rpe,
+      // Absent stays absent, never 0: an empty field is "no heart rate" (metrics phase 2).
+      ...(form.avgHr !== null ? { avgHr: form.avgHr } : {}),
+      ...(form.maxHr !== null ? { maxHr: form.maxHr } : {}),
       maxPain,
       strides: form.swap ? false : form.strides,
       tempo: form.swap ? false : form.tempo,

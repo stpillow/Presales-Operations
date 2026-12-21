@@ -5,7 +5,9 @@ import { BACKUP_SCHEMA_VERSION, BACKUP_TABLES, backupText, parseBackup, type Bac
 import { addDays, dateOf } from '../rules/calendar.ts'
 import { afterMorningCheck, stopMessage } from '../rules/redFlags.ts'
 import {
+  AddedSlot,
   GateTest,
+  HrSettings,
   Location,
   MorningCheck,
   PLANET_FITNESS_LOCATION_ID,
@@ -39,6 +41,8 @@ import {
   markOff,
   putWorkout,
   resetAll,
+  saveAddedSlot,
+  saveHrSettings,
   saveProgramOverride,
   saveSettings,
   setDumbbellMax,
@@ -129,6 +133,10 @@ async function seedHistory(): Promise<void> {
           miles: swap ? 0 : type === 'long' ? 4 + week * 0.5 : 3,
           minutes: swap ? 35 : 30 + week,
           effort: type === 'long' ? 'moderate' : 'easy',
+          // Runs from week 5 on carry their RPE (metrics phase 1); the earlier ones only the word, as older builds logged them.
+          ...(week >= 5 ? { rpe: type === 'long' ? 5 : 3 } : {}),
+          // From week 6 the watch is on, so those runs carry both heart-rate numbers (metrics phase 2).
+          ...(week >= 6 && !swap ? { avgHr: 140 + week, maxHr: 170 + week } : {}),
           maxPain: week % 3,
           strides: type === 'easy' && week > 2,
           tempo: type === 'long' && week === 6,
@@ -153,6 +161,9 @@ async function seedHistory(): Promise<void> {
           isDeload: week === 4,
           startedAt: `${date}T16:00:00.000Z`,
           ...(last ? {} : { finishedAt: `${date}T17:05:00.000Z`, maxPainDuring: week % 4 }),
+          // From week 5 on, Finish and End store the minutes, and Shawn rates some sessions (metrics phase 1).
+          ...(!last && week >= 5 ? { durationMinutes: 60 + week } : {}),
+          ...(!last && week >= 5 && letter !== 'C' ? { sessionRpe: letter === 'A' ? 7 : 6 } : {}),
           ...(week === 5 && letter === 'A' ? { notes: 'Left after the leg press; knee “off”' } : {}),
           status: last ? 'in-progress' : week === 5 && letter === 'A' ? 'abandoned' : 'finished',
           ...(atHotel ? { locationId: hotel.id } : week >= 3 ? { locationId: PLANET_FITNESS_LOCATION_ID } : {}),
@@ -251,6 +262,9 @@ async function seedHistory(): Promise<void> {
   await saveProgramOverride({ slotId: 'p2a-1', cues: ['Feet high on the plate', 'Knee tracks over the 2nd toe — “slow”'], substitutionIds: ['leg-press', 'leg-press-45'], editedOn: '2026-11-30' } as ProgramOverride, program)
   await saveProgramOverride({ slotId: 'p2c-1', substitutionIds: [], editedOn: '2026-12-01' } as ProgramOverride, program)
   await saveProgramOverride({ slotId: 'p2b-7', cues: ['Hips forward'], editedOn: '2026-12-02' } as ProgramOverride, program)
+  await saveAddedSlot({ id: 'added-k1', templateId: 'p2-a', exerciseId: 'db-bench-press', sets: 3, repsMin: 8, repsMax: 10, addedOn: '2026-12-03' }, program)
+  // Both heart-rate numbers set (metrics phase 2), so the fieldsUsed check covers the whole row.
+  await saveHrSettings({ id: 'heart-rate', maxHr: 190, restingHr: 50 })
 }
 
 /** The keys every row of a table uses, across the table: every field of the schema shows up somewhere. */
@@ -266,6 +280,8 @@ const SHAPES: Record<keyof BackupTables, readonly string[]> = {
   sessionMoves: Object.keys(SessionMove.shape),
   locations: Object.keys(Location.shape),
   programOverrides: Object.keys(ProgramOverride.shape),
+  addedSlots: Object.keys(AddedSlot.shape),
+  hrSettings: Object.keys(HrSettings.shape),
 }
 
 describe('the backup carries the whole database', () => {
@@ -341,8 +357,8 @@ describe('import is all or nothing', () => {
     await seedHistory()
     const { backup } = await exportBackup(T1)
     const before = await rawDump()
-    const newer = { ...backup, schemaVersion: 5 } as unknown as Backup
-    await expect(replaceAll(newer, program, TODAY)).rejects.toThrow('This backup is from a newer version of the app (schema version 5; this one reads up to 4).')
+    const newer = { ...backup, schemaVersion: 8 } as unknown as Backup
+    await expect(replaceAll(newer, program, TODAY)).rejects.toThrow('This backup is from a newer version of the app (schema version 8; this one reads up to 7).')
     const twice = { ...backup, runs: [...backup.runs, ...backup.runs.slice(0, 1)] }
     await expect(replaceAll(twice, program, TODAY)).rejects.toThrow('twice')
     expect(await rawDump()).toEqual(before)

@@ -1,30 +1,35 @@
 import { useId, useState, type ReactNode } from 'react'
 import { navigate } from '../app/router.ts'
 import { PROGRAM, availableAt } from '../app/session.ts'
+import { takeDraft } from '../app/strava.ts'
 import { useToday } from '../app/today.ts'
 import { Button } from '../components/Button.tsx'
-import { PAIN_SCALE, ScalePicker } from '../components/ScalePicker.tsx'
+import { NumberField } from '../components/NumberField.tsx'
+import { PAIN_SCALE, RPE_1_10, ScalePicker } from '../components/ScalePicker.tsx'
 import { Screen } from '../components/Screen.tsx'
 import { Stepper } from '../components/Stepper.tsx'
 import { Tap } from '../components/Tap.tsx'
-import { useActiveLocation, useHistory, useLocations, useSettings } from '../db/hooks.ts'
+import { useActiveLocation, useHistory, useHrSettings, useLocations, useSettings } from '../db/hooks.ts'
 import { addRun, deleteRun, type History } from '../db/repo.ts'
 import { runSwapGym } from '../rules/gymDay.ts'
 import { listedLocations } from '../rules/locations.ts'
 import type { IsoDate, Location, Run, RunType, Settings } from '../schema/index.ts'
 import { noSwapSuggestedWords, runLabel } from './Today.helpers.ts'
 import {
-  EFFORTS,
   MILES_MAX,
   MILES_STEP,
   MINUTES_MAX,
   MINUTES_STEP,
+  SECONDS_MAX,
+  joinTime,
+  splitTime,
   RUN_TYPES,
   dateLostWords,
   dayChoiceWords,
   dayChoicesNote,
-  effortWords,
   errorWords,
+  hrLoadWords,
+  hrProblemWords,
   isSwapType,
   leadWords,
   loggedDate,
@@ -32,9 +37,11 @@ import {
   loggerView,
   newRunId,
   noSuggestionWords,
+  formFromDraft,
   openForm,
   reasonSentence,
   resolveForm,
+  rpeNote,
   rowerCue,
   rowerCueFor,
   runPlanWords,
@@ -61,7 +68,7 @@ const ROWER_CUE = rowerCue(PROGRAM.running.rules)
 
 /**
  * One run, one hand, under ten seconds: the type preselected from the day's session, the engine's
- * suggestion in words (a swap is offered, never switched to), miles, minutes, effort, max pain, the
+ * suggestion in words (a swap is offered, never switched to), miles, minutes, effort (RPE 1 to 10), max pain, the
  * strides and tempo toggles, a Strava link and a note, with the week's miles against its target
  * updating as you type. Every decision comes from src/rules through loggerView; this file renders.
  */
@@ -92,10 +99,16 @@ export function RunLogger() {
 
 function Logger({ today, settings, history, active, locations }: { today: IsoDate; settings: Settings; history: History; active: Location; locations: Location[] }) {
   // The date is pinned when the logger opens: useToday() moves at midnight, and the form must not move with it.
-  const [form, setForm] = useState<RunForm>(() => openForm(today))
+  // Opened from the Strava screen, the form starts from that activity (max pain still to rate); otherwise empty for today.
+  const [form, setForm] = useState<RunForm>(() => {
+    const draft = takeDraft()
+    return draft ? formFromDraft(draft) : openForm(today)
+  })
   const [saved, setSaved] = useState<Run | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Shawn's max and resting HR (metrics phase 2): only the saved screen's HR-load line reads them here.
+  const hrSettings = useHrSettings()
 
   // A swap is judged and stored at the gym it was done at: today's at the active gym; an earlier day's
   // at the gym picked for it, else that day's lift's gym, else the active one (runSwapGym).
@@ -122,8 +135,11 @@ function Logger({ today, settings, history, active, locations }: { today: IsoDat
   }
 
   if (saved) {
+    const hrLine = hrLoadWords(saved, hrSettings ?? null)
     return (
       <Screen title={TITLE} lead={loggedWords(saved, today, history.morningChecks)}>
+        {/* The HR load (TRIMP) beside the sRPE words, only when the run and Settings can compute one; absent says nothing, never 0. */}
+        {hrLine ? <p className="text-body text-on-dark">{hrLine}</p> : null}
         <p role="status" className="text-body text-on-dark">
           {weekLine(view.summary, null)}
         </p>
@@ -188,7 +204,7 @@ function Logger({ today, settings, history, active, locations }: { today: IsoDat
               <Choice key={date} compact label={dayChoiceWords(date, today)} selected={!view.dateLost && view.date === date} onSelect={() => set({ date })} />
             ))}
           </div>
-          <Note>{dayChoicesNote(today, settings.startDate)}</Note>
+          <Note>{dayChoicesNote()}</Note>
         </Section>
       ) : null}
 
@@ -216,27 +232,36 @@ function Logger({ today, settings, history, active, locations }: { today: IsoDat
 
       <Section label="Distance and time">
         {resolved.swap ? (
-          <p className="text-body text-on-dark-dim">A swap is logged as 0 miles: it counts as the session and adds no miles. Its minutes are what it measures, so set them to save.</p>
+          <p className="text-body text-on-dark-dim">A swap is logged as 0 miles: it counts as the session and adds no miles. Its time is what it measures, so set it to save.</p>
         ) : (
           <Stepper label="Distance" unit="miles" decimal step={MILES_STEP} min={0} max={MILES_MAX} value={resolved.miles} onChange={(miles) => set({ miles })} />
         )}
         <p role="status" aria-live="polite" className="text-body text-on-dark">
           {weekLine(view.summary, { type: resolved.type, miles: resolved.miles })}
         </p>
-        <Stepper label="Time" unit="minutes" step={MINUTES_STEP} min={0} max={MINUTES_MAX} value={resolved.minutes} onChange={(minutes) => set({ minutes })} />
+        <Stepper label="Minutes" step={MINUTES_STEP} min={0} max={MINUTES_MAX} value={splitTime(resolved.minutes).minutes} onChange={(m) => set({ minutes: joinTime(m, splitTime(resolved.minutes).seconds) })} />
+        <Stepper label="Seconds" step={1} min={0} max={SECONDS_MAX} value={splitTime(resolved.minutes).seconds} onChange={(s) => set({ minutes: joinTime(splitTime(resolved.minutes).minutes, s) })} />
       </Section>
 
       <Section label="Effort">
-        <div role="radiogroup" aria-label="Effort" className="grid grid-cols-3 gap-2">
-          {EFFORTS.map((effort) => (
-            <Choice key={effort} compact label={effortWords(effort)} selected={resolved.effort === effort} onSelect={() => set({ effort })} />
-          ))}
-        </div>
+        <ScalePicker label="Effort (RPE)" value={resolved.rpe} options={RPE_1_10} onChange={(rpe) => set({ rpe })} />
+        <Note>{rpeNote(resolved.rpe)}</Note>
       </Section>
 
       <Section label="Pain">
         <ScalePicker label="Max pain during the run" value={resolved.maxPain} options={PAIN_SCALE} onChange={(maxPain) => set({ maxPain })} />
         <Note>Required: an unrated run is unknown, and unknown is not clean.</Note>
+      </Section>
+
+      <Section label="Heart rate">
+        <NumberField label="Average" unit="bpm" placeholder="—" value={resolved.avgHr} onChange={(avgHr) => set({ avgHr })} />
+        <NumberField label="Max" unit="bpm" placeholder="—" value={resolved.maxHr} onChange={(maxHr) => set({ maxHr })} />
+        <Note>Optional, from a watch. Leave empty for no heart rate; it never blocks Save. Filled in when a Strava activity has it.</Note>
+        {hrProblemWords(resolved.avgHr, resolved.maxHr) ? (
+          <p role="alert" className="text-body text-on-dark">
+            {hrProblemWords(resolved.avgHr, resolved.maxHr)}
+          </p>
+        ) : null}
       </Section>
 
       {resolved.swap ? null : (

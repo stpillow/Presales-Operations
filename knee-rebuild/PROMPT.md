@@ -22,7 +22,7 @@ These are set. Shawn flips the first two before handing this over if he disagree
 | Decision | Choice | Alternative, if flipped |
 |---|---|---|
 | Platform | Installable PWA, mobile-first, added to the iPhone home screen; works offline after first load | Native SwiftUI app; everything below still applies except the stack row |
-| Data | Local-first on the device: IndexedDB via Dexie, with JSON export and import for backup. No server, no accounts, no auth | Cross-device sync via Vercel Postgres in v2, not v1 |
+| Data | Local-first on the device: IndexedDB via Dexie, with JSON export and import for backup. No accounts. One server piece only: the Strava import function (`api/strava.ts`, Nov 6), which holds Strava's client secret and stores nothing; the log never leaves the phone | Cross-device sync via Vercel Postgres in v2, not v1 |
 | Stack | Vite + React 19 + TypeScript (strict) + Tailwind, vite-plugin-pwa, Zod for schemas, Vitest for the rules engine, Playwright for one smoke test | Next.js only if a server becomes necessary |
 | Deployment | Vercel, static build, preview deploy on every PR, production on the Vercel URL; a custom subdomain later if Shawn wants one | None |
 | Logic placement | A pure TypeScript rules module (src/rules/) holding every decision the app makes, fully unit-tested; React components render and collect input only | None |
@@ -41,14 +41,14 @@ Model it the way the program is written: a program has phases, a phase has three
 | SessionTemplate | phase, letter (A, B, C), slots[] | Nine templates across phases 1–3 |
 | Slot | order, exerciseId, sets, repsMin, repsMax or seconds, rpeTarget, unilateral, pairWithSlot, cues, progressionRule, substitutionIds[] in order | progressionRule is one of double-progression, height-then-load, range-then-load, time, fixed |
 | Exercise | id, name, pattern (squat, hinge, single-leg, hamstring, hip, calf, balance, plyo, push, pull, core, carry), equipment, loadType (dumbbell-each, stack, smith-plates, bodyweight, step-height, band, time), increment, unilateral | increment is the smallest step: 5 lb per dumbbell, one stack plate, 10 lb on the Smith, 2 in. of step height |
-| Workout | date, templateId, phase, week, isDeload, startedAt, finishedAt, maxPainDuring, notes, status | One per lift day |
+| Workout | date, templateId, phase, week, isDeload, startedAt, finishedAt, maxPainDuring, sessionRpe (1–10, optional), durationMinutes (optional), notes, status | One per lift day |
 | SetLog | workoutId, slotId, setNumber, side (left, right, both), load, reps or seconds, rpe, painDuring (0–10), stopped | side is required on unilateral slots; the injured side is logged first |
 | MorningCheck | date, appliesTo (workoutId or runId), stiffnessUnder30Min, worseThanYesterday, visibleSwelling, warmth, painChangePoints, redFlags[], notes | Four taps plus an optional note |
-| Run | date, type (mbr, easy, long, elliptical-swap, rower-swap), miles, minutes, effort (easy, moderate, hard), maxPain, strides, tempo, stravaUrl | Swaps count as the week's session but add no miles |
+| Run | date, type (mbr, easy, long, elliptical-swap, rower-swap), miles, minutes, rpe (1–10; optional on older runs), effort (easy, moderate, hard, written from rpe: 1–3, 4–6, 7–10), avgHr and maxHr (optional whole bpm, 30–250, from a watch via Strava or typed; absent is no heart rate, never 0), maxPain, strides, tempo, stravaUrl | Swaps count as the week's session but add no miles |
 | MileagePlan | week (1–12), targetMiles, isDown | Seeded from program.md |
 | GateTest | date, gate (1–3), item, valueInjured, valueOther, pass, manual | Hop tests store three trials per side and keep the best |
 | Reading (computed, never stored) | subject (workout, run or exercise), result (clean, hold, back-off), reasons[] | Derived from SetLogs and the matching MorningCheck |
-| Settings | injuredSide, startDate, dumbbellMax (75 or 60), restTimerSeconds, painPerSet (bool) | Also holds the export and import controls |
+| Settings | injuredSide, startDate, dumbbellMax (75 or 60), restTimerSeconds, painPerSet (bool) | Also holds the export and import controls. Shawn's max and resting heart rate are stored beside the settings row, not in it (their own one-row table), so older builds still read the row |
 
 ## 4. Rules engine
 
@@ -81,14 +81,14 @@ Nine screens behind a bottom tab bar (Today, Week, Progress, Gates, More). Each 
 | Screen | Must do |
 |---|---|
 | Today | Show the scheduled session (A, B, C, a run, or off), phase and week, a deload badge when it applies, yesterday's reading in words, and one button: Start. Red-flag state replaces all of it with the stop message |
-| Session runner | List the slots in order with cues visible. Per set: load, reps or seconds, RPE and pain as steppers prefilled from the engine's prescription; a side toggle on unilateral slots that starts on the injured side and shows the healthy side's rep budget; paired slots grouped as a superset; a rest timer that starts when a set is marked done; a Swap button listing the slot's substitutions in order; a Stop this exercise control that records the reason. Finish asks for max pain during the session and shows a summary |
+| Session runner | List the slots in order with cues visible. Per set: load, reps or seconds, RPE and pain as steppers prefilled from the engine's prescription; a side toggle on unilateral slots that starts on the injured side and shows the healthy side's rep budget; paired slots grouped as a superset; a rest timer that starts when a set is marked done; a Swap button listing the slot's substitutions in order; a Stop this exercise control that records the reason. Finish asks for max pain during the session, the whole session's RPE (optional, stored only if tapped) and its minutes (a stepper preset from the sets' times, or an estimate for a late entry), and shows a summary |
 | Morning check | Four taps (stiffness under 30 min, worse than yesterday, visible swelling, warmth), a pain-change stepper, a red-flag checklist, an optional note. On save, show the reading and what changes in the next session, one sentence each |
-| Run logger | Type, miles, minutes, effort, max pain, strides and tempo toggles, optional Strava link. Shows the week's miles against target as you log |
+| Run logger | Type, miles, minutes, effort as RPE 1–10 (unrated until tapped; Save waits for it, as for max pain), optional average and max heart rate (never blocks Save; filled from a Strava activity when it has them), max pain, strides and tempo toggles, optional Strava link. Shows the week's miles against target as you log |
 | Week | Seven-day strip with each day's session and its reading in words, the deload badge, miles logged against target, and a move-session action |
-| Progress | Per-exercise load over time (one chart at a time, picked from a list), symmetry per unilateral exercise as a percent over time, weekly miles actual against plan across the 12 weeks, and a count of consecutive clean days |
+| Progress | Per-exercise load over time (one chart at a time, picked from a list), symmetry per unilateral exercise as a percent over time, weekly miles actual against plan across the 12 weeks, weekly training load (RPE × minutes) with the warning in words and the week's HR load (TRIMP) in words beside it (the warning reads the RPE load alone), and a count of consecutive clean days |
 | Gates | The current gate's checklist with auto items evaluated live and manual items as toggles, a hop-test entry form (three trials per side, best kept, symmetry shown), and an Advance phase button that enables only when every item passes |
 | Program | Read-only view of the current phase's sessions, an editor for cues and substitutions, and program.md rendered as reference |
-| Settings | Injured side, start date, dumbbell max, rest timer length, pain per set or per exercise, export JSON, import JSON, clear red-flag state, reset all data |
+| Settings | Injured side, start date, dumbbell max, rest timer length, pain per set or per exercise, max and resting heart rate (optional; unset means no HR load), export JSON, import JSON, clear red-flag state, reset all data |
 
 ## 6. Build plan
 
@@ -114,7 +114,7 @@ How to operate, from the first message on:
 4. One commit per task, one PR per milestone, conventional commit messages, the preview URL in the PR description, and a three-line demo note: what to tap, what to expect, what's not done.
 5. Tests before UI for anything in section 4. A rule change without a test change is a bug.
 6. When program.md is ambiguous, take the reading that is more conservative for the knee, note it in PROGRAM-QUESTIONS.md, and keep going. Never change training content to make the data model simpler; change the model.
-7. Dependencies: only what section 2 names plus small, well-maintained utilities. No analytics, no telemetry, no external calls at runtime.
+7. Dependencies: only what section 2 names plus small, well-maintained utilities. No analytics, no telemetry, no external calls at runtime, except the app's own `/api/strava` when Shawn taps Connect or Check Strava (Nov 6); the page itself still talks only to its own origin.
 8. If you hit a wall (an iOS PWA limitation, a Dexie quirk, a rule that can't be computed from the logged data), say so in the PR with two options and a recommendation. Don't quietly simplify the behavior.
 9. Tick PLAN.md as tasks finish; it's the status page Shawn reads, so keep it truthful and short.
 
@@ -122,7 +122,7 @@ How to operate, from the first message on:
 
 Out of scope, so don't build toward them or leave hooks for them:
 
-- Strava, Apple Health or Whoop sync (v2 candidate: a small serverless function for Strava OAuth that imports runs)
+- Apple Health or Whoop sync, and background Strava sync (Strava import on tap came forward to v1 on Nov 6: `api/strava.ts`, PROGRAM-QUESTIONS 142; the other platforms' barriers are in docs/integrations.md)
 - Accounts, multi-user, or cross-device sync (v2 candidate: Vercel Postgres behind the same Dexie interface)
 - Push notifications; iOS PWAs make them unreliable, and a home-screen icon is the reminder
 - Nutrition, sleep, or any tracking beyond the knee signals and the training itself
